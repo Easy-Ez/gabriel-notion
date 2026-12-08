@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+Safer writes for agents that draft a change and apply it after a person approves it.
+
+- `PageMeta.contentVersion`: a fingerprint of the page's content (the page and every block under
+  it; comments and timestamps do not change it). Set by `pages.get` and by
+  `pages.getMeta(id, { contentVersion: true })`.
+- `pages.updateContent` and `pages.updateProperties` take `{ ifVersion }` and fail with the new
+  error `CONFLICT`, sending nothing, when the page changed since that version.
+- `pages.getMeta(id)`: reads only the page block (one record), for checks that do not need the body.
+- `pages.create({ id })` with `pages.newId()`, `comments.create({ id, discussionId })` and
+  `comments.reply(discussionId, markdown, { id })`: calling again with the same ID returns what the
+  first call created instead of writing twice.
+- New error `OUTCOME_UNKNOWN`: a transaction was sent but no clear answer came back (timeout,
+  dropped connection, 5xx). **Behavior change:** write methods used to report these as
+  `NETWORK_TIMEOUT` or `SERVER_ERROR`; `NETWORK_TIMEOUT` on a write now means the request was
+  never sent. Exhaustive `switch` statements over `NotionErrorCode` need the two new codes.
+- `toLLMContext()` on the results of `comments.list`, `search` and `databases.query`
+  (`<notion_comments>`, `<notion_search>`, `<notion_rows>` envelopes); the renderers
+  `discussionsToLLMContext`, `searchToLLMContext` and `rowsToLLMContext` are exported.
+- `pages.get(id, { maxBlocks, startBlockId })` reads a long page in parts, returning `truncated`
+  and `nextBlockId`.
+
 ## [0.1.2] - 2026-11-25
 
 - Documentation: the package README is now a complete API reference (every method, property value
