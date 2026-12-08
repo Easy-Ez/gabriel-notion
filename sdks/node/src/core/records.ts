@@ -127,7 +127,7 @@ export class Records {
       operations: operations.map((op) => ({ ...op, pointer: { ...op.pointer, spaceId: op.pointer.spaceId ?? spaceId } })),
     };
     if (opts.userAction) transaction.debug = { userAction: opts.userAction };
-    await this.http.call("saveTransactionsFanout", { requestId: newRandomId(), transactions: [transaction] }, { spaceId, ...(opts.signal ? { signal: opts.signal } : {}) });
+    await this.http.call("saveTransactionsFanout", { requestId: newRandomId(), transactions: [transaction] }, { spaceId, transaction: true, ...(opts.signal ? { signal: opts.signal } : {}) });
   }
 
   /**

@@ -22,7 +22,7 @@ export { extractFromDebugChrome, type ExtractOptions, type ExtractResult } from 
 export { extractFromChrome, extractFromChromeProfile, listChromeSessions, type ChromeProfileOptions, type ChromeProfileResult, type ChromeSession, type ExtractFromChromeOptions } from "./core/cookie-store.js";
 export type * from "./client/types.js";
 export { decodeProperties } from "./client/properties.js";
-export type { BlockAnchor, ContentEdit, CreatePageOptions, CreateCommentOptions } from "./client/write-api.js";
+export type { BlockAnchor, ContentEdit, CreatePageOptions, CreateCommentOptions, ReplyOptions, WriteOptions } from "./client/write-api.js";
 export type { PropertyInput } from "./client/write.js";
 export { MemoryStateStore, type StateStore, type StateWrite, type StateStoreHealth } from "./state/store.js";
 export { FileStateStore, defaultStateFile, type FileStateStoreOptions } from "./state/file.js";
@@ -47,7 +47,14 @@ export { normalizeActivities, recordsToLoad, editKey, eventId, type Activity, ty
 export { diffRecord, type RecordDiffTable } from "./client/events/record-diff.js";
 export { EventPipeline, type ConnectionGapEvent, type PipelineOptions, type PipelineHealth, type WatchedEntity, type WatchKind } from "./client/events/pipeline.js";
 export { Discovery, DEFAULT_RESCAN_INTERVAL_MS, type DiscoveryHealth, type DiscoveryOptions } from "./client/watch/discovery.js";
-export type { DeliveredEvent, PageWithContext } from "./client/client.js";
+export type { DeliveredEvent, PageWithContext, DiscussionsWithContext, SearchResultWithContext, RowsWithContext, ReadPageOptions } from "./client/client.js";
 export { ScopedNotionClient, type ScopePolicy, type ScopedWriteAction } from "./client/guard/scope.js";
-export { eventToLLMContext, pageToLLMContext, neutralize as neutralizeForLLM } from "./client/guard/llm-context.js";
+export {
+  eventToLLMContext,
+  pageToLLMContext,
+  discussionsToLLMContext,
+  searchToLLMContext,
+  rowsToLLMContext,
+  neutralize as neutralizeForLLM,
+} from "./client/guard/llm-context.js";
 export type { LoopDetectedEvent } from "./client/guard/origin.js";

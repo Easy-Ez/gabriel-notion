@@ -30,6 +30,38 @@ export interface CallOptions {
   signal?: AbortSignal;
   /** Internal: do not run the 401 session check (used by the session validator itself). */
   skipAuthCheck?: boolean;
+  /**
+   * The request applies a transaction. A failure after the request may have reached the server
+   * (timeout, dropped connection, 5xx) is reported as OUTCOME_UNKNOWN instead of
+   * NETWORK_TIMEOUT / SERVER_ERROR, because the write may or may not have been applied.
+   */
+  transaction?: boolean;
+}
+
+/** Error codes that mean the connection was never established, so nothing reached the server. */
+const NOT_SENT_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENETDOWN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "CERT_HAS_EXPIRED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+/** Whether a fetch failure certainly happened before the request was sent. */
+export function failedBeforeSending(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 6 && cur && typeof cur === "object"; depth++) {
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === "string" && NOT_SENT_CODES.has(code)) return true;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 export interface HttpClientOptions {
@@ -167,6 +199,9 @@ export class HttpClient {
         });
       } catch (err) {
         if (opts.signal?.aborted) throw cancelledError(opts.signal.reason);
+        if (opts.transaction && !failedBeforeSending(err)) {
+          throw new NotionError("OUTCOME_UNKNOWN", `${endpoint}: ${timeoutSignal.aborted ? "request timed out" : "connection failed"} after sending; the write may or may not have been applied`, { cause: err });
+        }
         const error = new NotionError("NETWORK_TIMEOUT", `${endpoint}: ${timeoutSignal.aborted ? "request timed out" : "network error"}`, { cause: err });
         if (safe && attempt < this.maxRetries) {
           this.logger.warn({ endpoint, attempt, reason: error.message }, "retrying after network error");
@@ -209,6 +244,9 @@ export class HttpClient {
           this.logger.warn({ endpoint, attempt, status: resp.status }, "retrying after server error");
           await this.sleep(fullJitterDelay(attempt++, 500, 8_000, this.random), opts.signal);
           continue;
+        }
+        if (opts.transaction) {
+          throw new NotionError("OUTCOME_UNKNOWN", `${endpoint}: HTTP ${resp.status}; the write may or may not have been applied`, { status: resp.status, rawError });
         }
         throw new NotionError("SERVER_ERROR", `${endpoint}: HTTP ${resp.status}`, { status: resp.status, rawError });
       }

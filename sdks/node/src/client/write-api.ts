@@ -1,11 +1,12 @@
 import type { NotionCore } from "../core/core.js";
-import { normalizeId } from "../core/ids.js";
+import { decodeBlockId, isNotionId, normalizeId } from "../core/ids.js";
 import type { Operation, RecordPointer } from "../core/records.js";
 import { NotionError } from "../errors.js";
 import { parseInline } from "../markdown/inline-parse.js";
 import { plainText, renderRichText } from "../markdown/inline-render.js";
 import type { Annotation, BlockRecord, BlockSpec, RichText, Segment } from "../markdown/model.js";
 import { parseMarkdown } from "../markdown/parse.js";
+import { contentVersion } from "./content-version.js";
 import { decodeProperties, type PropertySchema } from "./properties.js";
 import { RecordCache } from "./tree.js";
 import type { Comment, DatabaseMeta, PageMeta, Workspace } from "./types.js";
@@ -25,8 +26,22 @@ export type ContentEdit =
   | { op: "insert"; markdown: string; after?: BlockAnchor; before?: BlockAnchor }
   | { op: "update"; find: string; replace: string; all?: boolean };
 
+/** Options for writes that change an existing page. */
+export interface WriteOptions {
+  /**
+   * Write only if the page's `contentVersion` still equals this value; otherwise fail with
+   * CONFLICT before anything is sent.
+   */
+  ifVersion?: string;
+}
+
 export interface CreatePageOptions {
   parent: { pageId: string } | { databaseId: string } | { teamspaceId: string } | { private: true };
+  /**
+   * ID for the new page, from `pages.newId()`. Calling `create` again with the same ID returns the
+   * page created the first time instead of creating a second one.
+   */
+  id?: string;
   title?: string;
   markdown?: string;
   properties?: Record<string, PropertyInput>;
@@ -38,7 +53,7 @@ export interface CreatePageOptions {
 const MAX_OPS_PER_TRANSACTION = 900;
 const KEEP_ON_REPLACE = new Set(["page", "collection_view", "collection_view_page"]);
 const blockPtr = (id: string): RecordPointer => ({ table: "block", id });
-type BlockRec = BlockRecord & { discussions?: string[] };
+type BlockRec = BlockRecord & { discussions?: string[]; created_by_id?: string };
 
 async function writeContext(intl: Internals): Promise<WriteContext> {
   const ws = await intl.workspace();
@@ -53,6 +68,21 @@ async function submitAll(core: NotionCore, ops: Operation[], userAction: string)
   }
 }
 
+/** Throws CONFLICT when the loaded page no longer has the expected content version. */
+function checkVersion(cache: RecordCache, pageId: string, ifVersion: string | undefined): void {
+  if (ifVersion === undefined) return;
+  const now = contentVersion(pageId, cache);
+  if (now !== ifVersion) throw new NotionError("CONFLICT", `page ${pageId} changed since version ${ifVersion} (now ${now}); nothing was written`);
+}
+
+async function loadPage(intl: Internals, id: string): Promise<{ root: BlockRec; cache: RecordCache }> {
+  const root = (await intl.core.records.get<BlockRec>({ table: "block", id })).value;
+  const cache = new RecordCache(intl.core);
+  cache.blocks.set(id, { ...root, id });
+  await cache.loadSubtree(id);
+  return { root, cache };
+}
+
 function sameValues(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -60,7 +90,21 @@ function sameValues(a: unknown, b: unknown): boolean {
 // ------------------------------------------------------------------ pages.create
 
 export async function createPage(intl: Internals, opts: CreatePageOptions): Promise<PageMeta & { warnings: string[] }> {
-  const ctx = await writeContext(intl);
+  const base = await writeContext(intl);
+  let pending: string | undefined;
+  if (opts.id !== undefined) {
+    pending = normalizeId(opts.id, "id");
+    if (!intl.core.isWorkspaceBlockId(pending)) throw new NotionError("INVALID_ARGUMENT", "id must be a block ID for this workspace; get one from pages.newId()");
+  }
+  const requestedId = pending;
+  const ctx: WriteContext = {
+    ...base,
+    newBlockId: () => {
+      const next = pending ?? base.newBlockId();
+      pending = undefined;
+      return next;
+    },
+  };
   const specs = parseMarkdown(opts.markdown ?? "");
   let title: RichText | undefined = opts.title !== undefined ? parseInline(opts.title).text : undefined;
   if (title === undefined && specs[0]?.type === "header") title = specs.shift()!.title;
@@ -109,6 +153,15 @@ export async function createPage(intl: Internals, opts: CreatePageOptions): Prom
   }
   if (title) page.title = title;
 
+  if (requestedId) {
+    const existing = (await intl.core.getRecords<BlockRec>([blockPtr(requestedId)])).get(`block:${requestedId}`)?.value;
+    if (existing) {
+      const same = existing.alive !== false && existing.created_by_id === ctx.userId && existing.parent_id === parent.id && existing.parent_table === parent.table;
+      if (!same) throw new NotionError("INVALID_ARGUMENT", `id ${requestedId} is already used by another block`);
+      return { ...(await intl.pageMeta(requestedId)), warnings: ["the page already existed with this id; nothing was written"] };
+    }
+  }
+
   const plan = planBlocks(ctx, [page], parent);
   const pageId = plan.created[0]!;
   if (Object.keys(extra).length) {
@@ -130,10 +183,17 @@ export async function createPage(intl: Internals, opts: CreatePageOptions): Prom
 
 // ------------------------------------------------------------------ pages.updateProperties
 
-export async function updateProperties(intl: Internals, pageId: string, input: Record<string, PropertyInput>): Promise<PageMeta> {
+export async function updateProperties(intl: Internals, pageId: string, input: Record<string, PropertyInput>, opts: WriteOptions = {}): Promise<PageMeta> {
   const ctx = await writeContext(intl);
   const id = normalizeId(pageId, "pageId");
-  const row = (await intl.core.records.get<BlockRec>({ table: "block", id })).value;
+  let row: BlockRec;
+  if (opts.ifVersion !== undefined) {
+    const loaded = await loadPage(intl, id);
+    checkVersion(loaded.cache, id, opts.ifVersion);
+    row = loaded.root;
+  } else {
+    row = (await intl.core.records.get<BlockRec>({ table: "block", id })).value;
+  }
   let schema: Record<string, PropertySchema> = { title: { name: "title", type: "title" } };
   if (row.parent_table === "collection" && row.parent_id) schema = (await intl.database(row.parent_id)).schema;
   const encoded = encodeProperties(schema, input, ctx.spaceId);
@@ -197,13 +257,11 @@ export function annotateRange(text: RichText, start: number, end: number, ann: A
   return out;
 }
 
-export async function updateContent(intl: Internals, pageId: string, edit: ContentEdit): Promise<{ changedBlockIds: string[]; warnings: string[] }> {
+export async function updateContent(intl: Internals, pageId: string, edit: ContentEdit, opts: WriteOptions = {}): Promise<{ changedBlockIds: string[]; warnings: string[] }> {
   const ctx = await writeContext(intl);
   const id = normalizeId(pageId, "pageId");
-  const root = (await intl.core.records.get<BlockRec>({ table: "block", id })).value;
-  const cache = new RecordCache(intl.core);
-  cache.blocks.set(id, { ...root, id });
-  await cache.loadSubtree(id);
+  const { root, cache } = await loadPage(intl, id);
+  checkVersion(cache, id, opts.ifVersion);
   const content = (root.content ?? []).filter((c) => cache.block(c)?.alive !== false);
   const contentPtr = blockPtr(id);
   const ops: Operation[] = [];
@@ -311,6 +369,44 @@ export interface CreateCommentOptions {
   pageId: string;
   markdown: string;
   on?: { blockId: string } | { blockId: string; selection: string };
+  /**
+   * ID for the new comment (a UUID v4, e.g. `crypto.randomUUID()`). Calling `create` again with
+   * the same ID returns the comment created the first time instead of adding a second one.
+   */
+  id?: string;
+  /** ID for the new discussion (a UUID v4). Default: a random one. */
+  discussionId?: string;
+}
+
+export interface ReplyOptions {
+  /** ID for the reply (a UUID v4); calling `reply` again with it returns the first reply. */
+  id?: string;
+}
+
+/** A caller-chosen ID for a discussion or comment: a UUID, but not a block-style v8 ID (the server rejects those). */
+function recordIdArg(value: string | undefined, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isNotionId(value) || decodeBlockId(value)) throw new NotionError("INVALID_ARGUMENT", `${field} must be a UUID v4, e.g. from crypto.randomUUID()`);
+  return value.toLowerCase();
+}
+
+type CommentRec = { parent_id?: string; created_by_id?: string; created_time?: number; last_edited_time?: number; alive?: boolean; text?: RichText };
+
+/**
+ * The comment created by an earlier call with the same ID, or undefined when there is none.
+ * An ID that belongs to someone else's comment, or to another discussion, is an error.
+ */
+async function existingComment(intl: Internals, ctx: WriteContext, cid: string, discussionId: string | undefined, pageId: string): Promise<Comment | undefined> {
+  const c = (await intl.core.getRecords<CommentRec>([{ table: "comment", id: cid }])).get(`comment:${cid}`)?.value;
+  if (!c) return undefined;
+  if (c.alive === false || c.created_by_id !== ctx.userId || !c.parent_id || (discussionId !== undefined && c.parent_id !== discussionId)) {
+    throw new NotionError("INVALID_ARGUMENT", `id ${cid} is already used by another comment`);
+  }
+  const comment = toComment(cid, c.parent_id, c.text ?? [], ctx, pageId, pageId);
+  if (c.created_time) comment.createdTime = new Date(c.created_time).toISOString();
+  else delete comment.createdTime;
+  if (c.last_edited_time) comment.lastEditedTime = new Date(c.last_edited_time).toISOString();
+  return comment;
 }
 
 function commentArgs(ctx: WriteContext, id: string, discussionId: string, text: RichText): Record<string, unknown> {
@@ -346,11 +442,17 @@ export async function createComment(intl: Internals, opts: CreateCommentOptions)
   const ctx = await writeContext(intl);
   const pageId = normalizeId(opts.pageId, "pageId");
   const target = opts.on ? normalizeId(opts.on.blockId, "on.blockId") : pageId;
+  const requestedId = recordIdArg(opts.id, "id");
+  const requestedDiscussion = recordIdArg(opts.discussionId, "discussionId");
   const block = (await intl.core.records.get<BlockRec>({ table: "block", id: target })).value;
   const text = parseInline(opts.markdown.trim()).text;
   if (!text.length) throw new NotionError("INVALID_ARGUMENT", "comment markdown must not be empty");
-  const did = intl.core.newRecordId();
-  const cid = intl.core.newRecordId();
+  if (requestedId) {
+    const existing = await existingComment(intl, ctx, requestedId, requestedDiscussion, pageId);
+    if (existing) return existing;
+  }
+  const did = requestedDiscussion ?? intl.core.newRecordId();
+  const cid = requestedId ?? intl.core.newRecordId();
 
   const ops: Operation[] = [];
   let context: RichText = [];
@@ -380,13 +482,18 @@ export async function createComment(intl: Internals, opts: CreateCommentOptions)
   return toComment(cid, did, text, ctx, pageId, target);
 }
 
-export async function replyToDiscussion(intl: Internals, discussionId: string, markdown: string): Promise<Comment> {
+export async function replyToDiscussion(intl: Internals, discussionId: string, markdown: string, opts: ReplyOptions = {}): Promise<Comment> {
   const ctx = await writeContext(intl);
   const did = normalizeId(discussionId, "discussionId");
+  const requestedId = recordIdArg(opts.id, "id");
   const discussion = (await intl.core.records.get<{ parent_id?: string }>({ table: "discussion", id: did })).value;
   const text = parseInline(markdown.trim()).text;
   if (!text.length) throw new NotionError("INVALID_ARGUMENT", "reply markdown must not be empty");
-  const cid = intl.core.newRecordId();
+  if (requestedId) {
+    const existing = await existingComment(intl, ctx, requestedId, did, discussion.parent_id ?? "");
+    if (existing) return existing;
+  }
+  const cid = requestedId ?? intl.core.newRecordId();
   await intl.core.submit(
     [
       { pointer: { table: "comment", id: cid }, path: [], command: "update", args: commentArgs(ctx, cid, did, text) },

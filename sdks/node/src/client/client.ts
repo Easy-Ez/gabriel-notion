@@ -18,12 +18,25 @@ import { WatchState } from "../state/watch-state.js";
 import { EventPipeline, type ConnectionGapEvent, type PipelineHealth, type PipelineOptions } from "./events/pipeline.js";
 import { Discovery, type DiscoveryHealth, type WatchOptions } from "./watch/discovery.js";
 import { LoopGuard, SelfWrites, handlerContext, writeTarget, type LoopDetectedEvent } from "./guard/origin.js";
-import { attachLLMContext, eventToLLMContext, pageToLLMContext } from "./guard/llm-context.js";
+import { attachLLMContext, discussionsToLLMContext, eventToLLMContext, pageToLLMContext, rowsToLLMContext, searchToLLMContext } from "./guard/llm-context.js";
+import { contentVersion } from "./content-version.js";
 import { ScopedNotionClient, type ScopePolicy } from "./guard/scope.js";
 import type { EventType, NotionEvent, ProtocolDriftEvent } from "./events/types.js";
 import { decodeProperties, propertyId, type PropertySchema } from "./properties.js";
 import { RecordCache } from "./tree.js";
-import { createComment, createPage, replyToDiscussion, updateContent, updateProperties, type ContentEdit, type CreateCommentOptions, type CreatePageOptions, type Internals } from "./write-api.js";
+import {
+  createComment,
+  createPage,
+  replyToDiscussion,
+  updateContent,
+  updateProperties,
+  type ContentEdit,
+  type CreateCommentOptions,
+  type CreatePageOptions,
+  type Internals,
+  type ReplyOptions,
+  type WriteOptions,
+} from "./write-api.js";
 import type { PropertyInput } from "./write.js";
 import type {
   Block,
@@ -74,6 +87,27 @@ export interface ClientEvents extends Record<string, unknown> {
 export type DeliveredEvent<T extends EventType = EventType> = NotionEvent<T> & { toLLMContext(): string };
 /** A page read with `toLLMContext()` attached (non-enumerable). */
 export type PageWithContext = PageResult & { toLLMContext(): string };
+/** `comments.list` result with `toLLMContext()` attached (non-enumerable). */
+export type DiscussionsWithContext = Discussion[] & { toLLMContext(): string };
+/** `search` result with `toLLMContext()` attached (non-enumerable). */
+export type SearchResultWithContext = { results: SearchHit[]; truncated: boolean } & { toLLMContext(): string };
+/** `databases.query` result with `toLLMContext()` attached (non-enumerable). */
+export type RowsWithContext = Page<Row> & { toLLMContext(): string };
+
+export interface ReadPageOptions {
+  format?: "markdown" | "blocks";
+  /**
+   * Stop after about this many blocks, at a top-level block boundary (at least one top-level
+   * block is always read). The result then has `truncated: true` and `nextBlockId`.
+   */
+  maxBlocks?: number;
+  /** Start at this top-level block (a previous result's `nextBlockId`) instead of the beginning. */
+  startBlockId?: string;
+  signal?: AbortSignal;
+}
+
+/** Top-level blocks read per batch when `maxBlocks` limits a page read. */
+const PARTIAL_READ_BATCH = 200;
 
 export interface ClientHealth {
   status: "ok" | "degraded" | "dead";
@@ -400,7 +434,7 @@ export class NotionClient {
       editedBetween?: [Date, Date];
       limit?: number;
     } = {},
-  ): Promise<{ results: SearchHit[]; truncated: boolean }> {
+  ): Promise<SearchResultWithContext> {
     const limit = opts.limit ?? 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > SEARCH_MAX) {
       throw new NotionError("INVALID_ARGUMENT", `limit must be 1–${SEARCH_MAX}: the server returns at most ${SEARCH_MAX} results and has no continuation`);
@@ -447,7 +481,7 @@ export class NotionClient {
       if (typeof excerpt === "string" && excerpt) hit.highlight = excerpt.replace(/<\/?[a-zA-Z][^>]*>/g, "");
       results.push(hit);
     }
-    return { results, truncated: results.length >= limit };
+    return withSearchContext({ results, truncated: results.length >= limit });
   }
 
   // ---------------------------------------------------------------- pages
@@ -457,32 +491,88 @@ export class NotionClient {
      * Reads a page: metadata, decoded properties (database rows), and the body as
      * Notion-flavored Markdown (default) or as a block tree. The whole subtree is read.
      */
-    get: async (pageId: string, opts: { format?: "markdown" | "blocks"; signal?: AbortSignal } = {}): Promise<PageWithContext> => {
+    get: async (pageId: string, opts: ReadPageOptions = {}): Promise<PageWithContext> => {
       return attachLLMContext(await this.readPage(pageId, opts), pageToLLMContext) as PageWithContext;
+    },
+
+    /**
+     * Reads only the page block: one record, no body. With `contentVersion: true` it also reads
+     * every block under the page (the same records `pages.get` reads, without rendering) to compute
+     * `contentVersion`.
+     */
+    getMeta: async (pageId: string, opts: { contentVersion?: boolean; signal?: AbortSignal } = {}): Promise<PageMeta> => {
+      await this.workspace();
+      const id = normalizeId(pageId, "pageId");
+      const root = (await this.core.records.get<BlockRec>({ table: "block", id }, opts.signal)).value;
+      if (!opts.contentVersion) return pageMeta({ ...root, id });
+      const cache = this.cache();
+      cache.blocks.set(id, { ...root, id });
+      await cache.loadSubtree(id, opts.signal);
+      return { ...pageMeta({ ...root, id }, cache), contentVersion: contentVersion(id, cache) };
+    },
+
+    /** A new page ID for `pages.create({ id })`, so that retrying the create cannot make a second page. */
+    newId: async (): Promise<string> => {
+      await this.workspace();
+      return this.core.newBlockId();
     },
 
     /** Creates a page (or a database row) with an optional Markdown body; returns it with any skipped-block warnings. */
     create: (opts: CreatePageOptions) => this.guarded(writeTargetOf(opts.parent), () => createPage(this.internals(), opts)),
 
     /** Updates the title (any page) or properties (database rows) by property name; verified by read-back. */
-    updateProperties: (pageId: string, properties: Record<string, PropertyInput>) => this.guarded(safeId(pageId), () => updateProperties(this.internals(), pageId, properties)),
+    updateProperties: (pageId: string, properties: Record<string, PropertyInput>, opts?: WriteOptions) =>
+      this.guarded(safeId(pageId), () => updateProperties(this.internals(), pageId, properties, opts)),
 
     /**
      * Edits the body: `replace_all` (keeps subpages and inline databases), `insert` (after or before
      * a top-level block), or `update` (find and replace within one block's Markdown).
      */
-    updateContent: (pageId: string, edit: ContentEdit) => this.guarded(safeId(pageId), () => updateContent(this.internals(), pageId, edit)),
+    updateContent: (pageId: string, edit: ContentEdit, opts?: WriteOptions) => this.guarded(safeId(pageId), () => updateContent(this.internals(), pageId, edit, opts)),
   };
 
-  private readPage = async (pageId: string, opts: { format?: "markdown" | "blocks"; signal?: AbortSignal } = {}): Promise<PageResult> => {
+  private readPage = async (pageId: string, opts: ReadPageOptions = {}): Promise<PageResult> => {
     {
       const ws = await this.workspace();
       const id = normalizeId(pageId, "pageId");
+      if (opts.maxBlocks !== undefined && (!Number.isInteger(opts.maxBlocks) || opts.maxBlocks < 1)) throw new NotionError("INVALID_ARGUMENT", "maxBlocks must be a positive integer");
       const root = (await this.core.records.get<BlockRec>({ table: "block", id }, opts.signal)).value;
       const cache = this.cache();
       cache.blocks.set(id, { ...root, id });
-      await cache.loadSubtree(id, opts.signal);
+      const partial = opts.maxBlocks !== undefined || opts.startBlockId !== undefined;
+      let nextBlockId: string | undefined;
+      if (!partial) {
+        await cache.loadSubtree(id, opts.signal);
+      } else {
+        const top = root.content ?? [];
+        let i = 0;
+        if (opts.startBlockId !== undefined) {
+          i = top.indexOf(normalizeId(opts.startBlockId, "startBlockId"));
+          if (i < 0) throw new NotionError("INVALID_ARGUMENT", "startBlockId is not a top-level block of this page");
+        }
+        const limit = opts.maxBlocks ?? Number.POSITIVE_INFINITY;
+        const included: string[] = [];
+        let count = 0;
+        let full = false;
+        while (i < top.length && !full) {
+          const chunk = top.slice(i, i + Math.max(1, Math.min(limit - count, PARTIAL_READ_BATCH)));
+          const counts = await cache.loadSubtrees(chunk, opts.signal);
+          for (const bid of chunk) {
+            const n = counts.get(bid) ?? 1;
+            if (included.length > 0 && count + n > limit) {
+              full = true;
+              break;
+            }
+            included.push(bid);
+            count += n;
+            i++;
+          }
+        }
+        if (i < top.length) nextBlockId = top[i];
+        cache.blocks.set(id, { ...root, id, content: included });
+      }
       const page = pageMeta({ ...root, id }, cache);
+      if (!partial) page.contentVersion = contentVersion(id, cache);
 
       let properties = {};
       if (root.parent_table === "collection" && root.parent_id) {
@@ -492,6 +582,10 @@ export class NotionClient {
       }
 
       const result: PageResult = { page, properties, unknownBlockIds: [] };
+      if (nextBlockId) {
+        result.truncated = true;
+        result.nextBlockId = nextBlockId;
+      }
       if (opts.format === "blocks") {
         const build = (bid: string, depth: number): Block | undefined => {
           const b = cache.block(bid);
@@ -564,7 +658,7 @@ export class NotionClient {
      * so pages neither overlap nor skip while the cache lives. A cursor used after expiry re-runs
      * the query and continues at the same offset (rows changed meanwhile may shift).
      */
-    query: async (dbId: string, opts: { filter?: Filter; sorts?: Sort[]; view?: string; limit?: number; cursor?: string; signal?: AbortSignal } = {}): Promise<Page<Row>> => {
+    query: async (dbId: string, opts: { filter?: Filter; sorts?: Sort[]; view?: string; limit?: number; cursor?: string; signal?: AbortSignal } = {}): Promise<RowsWithContext> => {
       const ws = await this.workspace();
       const limit = opts.limit ?? 100;
       if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new NotionError("INVALID_ARGUMENT", "limit must be 1–1000");
@@ -633,7 +727,7 @@ export class NotionClient {
       const next = offset + limit;
       const page: Page<Row> = { results, hasMore: next < entry.ids.length };
       if (page.hasMore) page.nextCursor = Buffer.from(JSON.stringify({ h: hash, o: next })).toString("base64url");
-      return page;
+      return attachLLMContext(page, (p) => rowsToLLMContext(meta, p.results, { hasMore: p.hasMore })) as RowsWithContext;
     },
   };
 
@@ -641,15 +735,17 @@ export class NotionClient {
 
   readonly comments = {
     /** Discussions on the page and on any block in it, with their comments in order. */
-    list: async (pageId: string, opts: { includeResolved?: boolean; signal?: AbortSignal } = {}): Promise<Discussion[]> => {
+    list: async (pageId: string, opts: { includeResolved?: boolean; signal?: AbortSignal } = {}): Promise<DiscussionsWithContext> => {
       await this.workspace();
       const id = normalizeId(pageId, "pageId");
       const root = (await this.core.records.get<BlockRec>({ table: "block", id }, opts.signal)).value;
       const cache = this.cache();
       cache.blocks.set(id, { ...root, id });
       await cache.loadSubtree(id, opts.signal);
+      const meta = pageMeta({ ...root, id }, cache);
+      const withContext = (list: Discussion[]) => attachLLMContext(list, (l) => discussionsToLLMContext(meta, l)) as DiscussionsWithContext;
       const discussionIds = [...cache.blocks.values()].flatMap((b) => (b as BlockRec).discussions ?? []);
-      if (!discussionIds.length) return [];
+      if (!discussionIds.length) return withContext([]);
       const dmap = await this.core.getRecords<{ parent_id?: string; resolved?: boolean; context?: RichText; comments?: string[]; alive?: boolean }>(
         discussionIds.map((did) => ({ table: "discussion", id: did })),
         opts.signal,
@@ -669,7 +765,7 @@ export class NotionClient {
       await cache.loadUsers(mentioned, opts.signal);
       const missing = { blocks: new Set<string>(), users: new Set<string>(), collections: new Set<string>() };
 
-      return discussions.map(({ id: did, v }) => {
+      return withContext(discussions.map(({ id: did, v }) => {
         const blockId = v!.parent_id ?? id;
         const comments: Comment[] = (v!.comments ?? [])
           .map((cid) => ({ cid, c: cmap.get(`comment:${cid}`)?.value }))
@@ -686,14 +782,14 @@ export class NotionClient {
         const ctx = plainText(v!.context);
         if (ctx) d.context = ctx;
         return d;
-      });
+      }));
     },
 
     /** Adds a page, block or inline (selection) comment in a new discussion. */
     create: (opts: CreateCommentOptions) => this.guarded(safeId(opts.pageId), () => createComment(this.internals(), opts)),
 
     /** Replies in an existing discussion. */
-    reply: (discussionId: string, markdown: string) => this.guarded(safeId(discussionId), () => replyToDiscussion(this.internals(), discussionId, markdown)),
+    reply: (discussionId: string, markdown: string, opts?: ReplyOptions) => this.guarded(safeId(discussionId), () => replyToDiscussion(this.internals(), discussionId, markdown, opts)),
   };
 
   toJSON(): Record<string, unknown> {
@@ -718,6 +814,11 @@ function toUser(raw: unknown): User | undefined {
   const type = src.membership_type ?? src.membershipType ?? src.role;
   if (typeof type === "string") user.type = type;
   return user;
+}
+
+/** Attaches `toLLMContext()` to a search result. */
+function withSearchContext(result: { results: SearchHit[]; truncated: boolean }): SearchResultWithContext {
+  return attachLLMContext(result, (r) => searchToLLMContext(r.results, { truncated: r.truncated })) as SearchResultWithContext;
 }
 
 /** The page a write lands on, for the loop guard. */

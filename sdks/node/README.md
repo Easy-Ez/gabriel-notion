@@ -161,26 +161,50 @@ When `truncated` is `true`, narrow the query (`under`, date ranges) instead of p
 ### `pages.get`
 
 ```ts
-client.pages.get(id, { format?: "markdown" | "blocks", signal? }): Promise<PageResult>
+client.pages.get(id, { format?: "markdown" | "blocks", maxBlocks?, startBlockId?, signal? }): Promise<PageResult>
 ```
 
 | Field | Type | |
 | --- | --- | --- |
-| `page` | `PageMeta` | `{ id, url, title, parent?, icon?, cover?, locked, createdTime?, lastEditedTime?, createdBy?, lastEditedBy? }` |
+| `page` | `PageMeta` | `{ id, url, title, parent?, icon?, cover?, locked, createdTime?, lastEditedTime?, createdBy?, lastEditedBy?, contentVersion? }` |
 | `properties` | `Record<string, PropertyValue>` | Database rows only, keyed by property name; see [Property values](#property-values) |
 | `markdown` | `string` | Default format: the whole page as [Notion-flavored Markdown](#markdown) |
 | `blocks` | `Block[]` | With `format: "blocks"`: the raw block records as a tree (`children`), stopping at child pages and databases |
 | `unknownBlockIds` | `string[]` | Blocks the Markdown renderer does not support (left out) |
+| `truncated`, `nextBlockId` | `true`, `string` | Only when `maxBlocks` stopped the read early |
 | `toLLMContext()` | `() => string` | Non-enumerable; see [LLM context](#llm-context) |
 
-The whole subtree is read, however large (a page of 5,000 blocks takes a few seconds).
+The whole subtree is read, however large (a page of 5,000 blocks takes a few seconds), and
+`page.contentVersion` is set (see [Concurrent edits](#concurrent-edits)).
 `parent.type` is `page`, `block`, `database`, `teamspace` or `workspace`.
+
+To read a long page in parts, pass `maxBlocks`: top-level blocks are read in order, each with
+everything under it, and the read stops before the top-level block that would go over the limit
+(the first one is always read, however large). The result then has `truncated: true` and
+`nextBlockId`; pass that as `startBlockId` to continue. A partial read has no `contentVersion`.
+
+```ts
+let part = await client.pages.get(id, { maxBlocks: 500 });
+while (part.truncated) part = await client.pages.get(id, { maxBlocks: 500, startBlockId: part.nextBlockId });
+```
+
+### `pages.getMeta`
+
+```ts
+client.pages.getMeta(id, { contentVersion?: boolean, signal? }): Promise<PageMeta>
+```
+
+Reads only the page block: one record, no body, no child blocks. With `contentVersion: true` it
+also reads every block under the page (the same records `pages.get` reads, without rendering
+Markdown or loading mentioned users) to fill in `contentVersion`; that costs as much as reading
+the page.
 
 ### `pages.create`
 
 ```ts
 client.pages.create({
   parent: { pageId } | { databaseId } | { teamspaceId } | { private: true },
+  id?: string,                                     // from client.pages.newId(); makes retries safe
   title?: string,
   markdown?: string,
   properties?: Record<string, PropertyInput>,      // database rows: by property name
@@ -193,11 +217,16 @@ client.pages.create({
 * Elements that can only refer to existing blocks — existing subpages, databases, synced blocks,
   files — are not created; each is reported in `warnings`.
 * The page is read back before the call returns.
+* With `id` (from `await client.pages.newId()`, a block ID of the bound workspace), calling
+  `create` again with the same `id` and parent returns the page made the first time, with the
+  warning `the page already existed with this id; nothing was written`, instead of creating a
+  second one. Use it to retry after `OUTCOME_UNKNOWN`. An `id` another block already uses fails
+  with `INVALID_ARGUMENT`.
 
 ### `pages.updateProperties`
 
 ```ts
-client.pages.updateProperties(id, { title: "New title", Status: "Done", Due: { start: "2026-12-01" } }): Promise<PageMeta>
+client.pages.updateProperties(id, { title: "New title", Status: "Done", Due: { start: "2026-12-01" } }, { ifVersion? }): Promise<PageMeta>
 ```
 
 Sets the title of any page and the properties of a database row, by property name (the title is
@@ -207,7 +236,7 @@ unique ID, button) and file properties fail with `INVALID_ARGUMENT`.
 ### `pages.updateContent`
 
 ```ts
-client.pages.updateContent(id, edit): Promise<{ changedBlockIds: string[]; warnings: string[] }>
+client.pages.updateContent(id, edit, { ifVersion? }): Promise<{ changedBlockIds: string[]; warnings: string[] }>
 ```
 
 | `edit` | Effect | Official equivalent |
@@ -221,6 +250,36 @@ top-level block's text. A `find` that spans blocks fails with `INVALID_ARGUMENT`
 
 Every write is read back before it returns and fails with `WRITE_NOT_APPLIED` if the server
 answered 200 but the change is not there.
+
+### Concurrent edits
+
+`contentVersion` is a fingerprint of what a page shows: the page block and every block under it,
+with child pages and databases counted by their title and format only. It changes when any of
+those blocks is added, removed, moved or edited, and stays the same when only comments, edit
+timestamps or the contents of child pages change. Pass it as `ifVersion` to write only if nobody
+changed the page since you read it:
+
+```ts
+const { contentVersion } = await client.pages.getMeta(id, { contentVersion: true }); // or pages.get(id).page
+// … a person reviews the draft …
+try {
+  await client.pages.updateContent(id, { op: "replace_all", markdown }, { ifVersion: contentVersion });
+} catch (err) {
+  if (isNotionError(err, "CONFLICT")) { /* someone edited the page: read it again, redo the draft */ }
+  else throw err;
+}
+```
+
+On a mismatch the call fails with `CONFLICT` before anything is sent. The check reads the page
+right before the transaction; an edit that lands in the milliseconds between the two is not
+detected.
+
+Do not use the page's `lastEditedTime` for this. Checked on a live page (2026-12-08): while
+someone edits blocks of a page in the Notion web editor, the page block's `last_edited_time` and
+version are updated once, as the editing starts, and not again for the edits that follow within
+the same burst — one paragraph edited a dozen times and a new paragraph added left the page block
+three seconds behind the last edit. `contentVersion` changed and the stale `ifVersion` was refused
+with `CONFLICT`.
 
 ## Property values
 
@@ -294,9 +353,9 @@ re-runs the query and resumes at the offset.
 ## Comments
 
 ```ts
-client.comments.list(pageId, { includeResolved? = false }): Promise<Discussion[]>
-client.comments.create({ pageId, markdown, on?: { blockId } | { blockId, selection } }): Promise<Comment>
-client.comments.reply(discussionId, markdown): Promise<Comment>
+client.comments.list(pageId, { includeResolved? = false }): Promise<Discussion[]>   // with toLLMContext()
+client.comments.create({ pageId, markdown, on?: { blockId } | { blockId, selection }, id?, discussionId? }): Promise<Comment>
+client.comments.reply(discussionId, markdown, { id? }): Promise<Comment>
 ```
 
 * `Discussion` is `{ id, blockId, resolved, context?, comments: Comment[] }`; `context` is the text an
@@ -304,6 +363,9 @@ client.comments.reply(discussionId, markdown): Promise<Comment>
 * `Comment` is `{ id, discussionId, authorId?, createdTime?, lastEditedTime?, markdown, text }`.
 * Without `on` the comment is page-level; `{ blockId }` attaches it to a block;
   `{ blockId, selection }` makes an inline comment on that exact text inside the block.
+* `id` (the new comment) and `discussionId` (the new discussion) are UUID v4 values you choose, e.g.
+  `crypto.randomUUID()`. Calling `create` or `reply` again with the same `id` returns the comment
+  made the first time instead of posting it twice; use it to retry after `OUTCOME_UNKNOWN`.
 
 ## Markdown
 
@@ -455,6 +517,18 @@ allowed teamspace; search hits outside are dropped. Anything else throws
 const prompt = page.toLLMContext();      // or event.toLLMContext()
 ```
 
+| Result | Envelope | `<content>` holds |
+| --- | --- | --- |
+| `pages.get()` | `<notion_page>` | The page's Markdown |
+| delivered events | `<notion_event>` | The record's title or comment text |
+| `comments.list()` | `<notion_comments>` | Each discussion (block, resolved, quoted text) with its comments |
+| `search()` | `<notion_search>` | Each hit's ID, type, title and excerpt |
+| `databases.query()` | `<notion_rows>` | Each row's ID, title and property values |
+
+The same renderers are exported for values you hold yourself: `pageToLLMContext`,
+`eventToLLMContext`, `discussionsToLLMContext(pageMeta, discussions)`,
+`searchToLLMContext(hits)` and `rowsToLLMContext(database, rows)`.
+
 ```text
 <notion_page untrusted="true">
   <meta>
@@ -506,12 +580,14 @@ try {
 
 | Code | Meaning |
 | --- | --- |
-| `RATE_LIMITED`, `NETWORK_TIMEOUT`, `SERVER_ERROR` | Retryable; retries exhausted |
+| `RATE_LIMITED`, `NETWORK_TIMEOUT`, `SERVER_ERROR` | Retryable; retries exhausted. For writes, `NETWORK_TIMEOUT` means the request was never sent |
 | `AUTH_DEAD` | The session is gone; sign in again |
 | `NOT_FOUND` | Does not exist **or** you cannot read it (Notion does not distinguish) |
 | `PERMISSION_DENIED` | 403, or your role is too low for the write |
 | `WRITE_REJECTED` | The server refused the transaction |
 | `WRITE_NOT_APPLIED` | The server said 200 but the read-back does not show the change |
+| `CONFLICT` | `ifVersion` no longer matches the page: someone changed it. Nothing was sent; read the page again |
+| `OUTCOME_UNKNOWN` | A write was sent but no clear answer came back (timeout, dropped connection, 5xx): it may or may not have been applied. Read back to check before writing again, or retry `pages.create` / `comments.create` / `comments.reply` with the same `id`. Not retried automatically |
 | `INVALID_ARGUMENT`, `INVALID_STATE` | Bad input, or the call does not fit the current state |
 | `CANCELLED` | Aborted through a `signal` |
 | `BROWSER_NOT_FOUND`, `SIGN_IN_TIMEOUT` | Interactive sign-in |

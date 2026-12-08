@@ -119,6 +119,11 @@ key, the activity cursor of every watched page and data source, and the most rec
   * Every other endpoint is a write and is retried only on 429. Replaying a transaction is not
     proven safe: it bumps record versions, and replaying list operations was never tested.
   * 429 honors `Retry-After` when present.
+* A transaction whose outcome cannot be known fails with `OUTCOME_UNKNOWN` instead of
+  `NETWORK_TIMEOUT` / `SERVER_ERROR`: a timeout, a connection that failed after it was
+  established, or a 5xx answer. A failure that certainly happened before the request was sent
+  (connection refused, DNS failure, unreachable network, connect timeout, TLS certificate error)
+  keeps `NETWORK_TIMEOUT`.
 * Status mapping: 403 → `PERMISSION_DENIED`, 404 → `NOT_FOUND`, 413 → `INVALID_ARGUMENT`,
   400 `ValidationError` on a write → `WRITE_REJECTED`, 5xx → `SERVER_ERROR`, other non-2xx →
   `NOTION_API_ERROR`. `rawError` keeps only `name`, `message`, `errorId`, `debugMessage` and
@@ -147,6 +152,33 @@ key, the activity cursor of every watched page and data source, and the most rec
   padding; the initial tree is `{ r: "<id>,\"start\",\"end\"", n: { [r]: { s: { x: <id>, i:
   [{t:"s"},{t:"e"}], l: "" }, c: [] } } }`.
 * Writes larger than 900 operations are split into several transactions, in order.
+* **Content version.** A page's `contentVersion` is `c1-` followed by the first 27 characters of
+  the base64url SHA-256 over its blocks in document order: the page block, then depth first every
+  block in its `content` lists, each as `<id>:<canonical JSON>\n` of the fields `type`, `alive`,
+  `properties`, `format`, `content`, `collection_id`, `view_ids`, `file_ids` (object keys sorted).
+  Child pages and databases are included without their `content`, and nothing below them is
+  visited; dead blocks are included but not descended into; a block missing from the read hashes
+  as `<id>:missing\n`. `version`, `last_edited_*`, `discussions` and `crdt_*` are left out, so
+  comments and edit timestamps do not change it. `pages.get` sets it on whole-page reads;
+  `pages.getMeta(id)` reads only the page block and sets it only with `contentVersion: true`,
+  which reads the whole subtree as `pages.get` does.
+* **Conditional writes.** `pages.updateContent` and `pages.updateProperties` accept
+  `{ ifVersion }`. The write reads the page's subtree, computes its content version and, when it
+  differs, fails with `CONFLICT` before any transaction is sent. The check and the transaction
+  are separate requests; an edit landing between them is not detected.
+* **Caller-chosen IDs.** `pages.create({ id })` takes a block ID of the bound workspace (§5 v8
+  layout; `pages.newId()` makes one) for the new page. If a block with that ID exists, is alive,
+  was created by the account and has the requested parent, the call writes nothing and returns
+  that page with a warning; any other existing block with the ID fails with `INVALID_ARGUMENT`.
+  `comments.create({ id, discussionId? })` and `comments.reply(discussionId, markdown, { id })`
+  take UUID v4 IDs (v8 block IDs are refused, as the server refuses them); an existing live
+  comment with that ID by the account (in that discussion, when one is given) is returned instead
+  of writing again.
+* **Partial page reads.** `pages.get(id, { maxBlocks?, startBlockId? })` reads top-level blocks in
+  order, each with its subtree, and stops before the top-level block that would take the count
+  above `maxBlocks` (the first one is always read). The result then has `truncated: true` and
+  `nextBlockId`; `startBlockId` (a top-level block of the page) resumes there. A partial read has
+  no `contentVersion`.
 * Every write method MUST read its records back before returning and fail with
   `WRITE_NOT_APPLIED` when they do not show the intended change.
 * Data source queries use `queryCollection` with `source`, a `collectionView` (required; 400
@@ -437,6 +469,7 @@ ends with a `connection.gap` event.
   its `parent_table` / `parent_id` chain (through blocks and data sources) reaches a root or an
   allowed teamspace. With neither list, location is not limited. Search hits outside the scope
   are left out; `allowSearch: false` and `allowUsers: false` disable search and member lookups.
+* `pages.getMeta` is a read and follows the same location rules; `pages.newId` sends nothing.
 * Writes: `write.readOnly`, `write.allowedActions` (`pages.create`, `pages.updateProperties`,
   `pages.updateContent`, `comments.create`, `comments.reply`), and `approval(action, params)`
   consulted before every write. Creating in the private section is refused when roots are set.
@@ -444,13 +477,18 @@ ends with a `connection.gap` event.
 
 ### 11.4 Content for LLMs
 
-* Delivered events and `pages.get()` results carry a non-enumerable `toLLMContext()`. It renders
-  `<notion_event untrusted="true">` / `<notion_page untrusted="true">` with a `<meta>` section
-  (IDs, type, times, authors, origin, parent; titles on one line) and a `<content>` section (the
-  page's Markdown, or the event record's title or comment text).
+* Delivered events and the results of `pages.get()`, `comments.list()`, `search()` and
+  `databases.query()` carry a non-enumerable `toLLMContext()`. It renders
+  `<notion_event untrusted="true">`, `<notion_page untrusted="true">`,
+  `<notion_comments untrusted="true">`, `<notion_search untrusted="true">` or
+  `<notion_rows untrusted="true">` with a `<meta>` section (IDs, type, times, authors, origin,
+  parent, counts; titles on one line) and a `<content>` section (the page's Markdown, the event
+  record's title or comment text, the discussions with their comments, the search hits with
+  titles and excerpts, or the rows with their property values).
 * Every sequence in the content that could open or close one of the envelope's tags
-  (`notion_event`, `notion_page`, `meta`, `content`, in any case and with spaces after `<` or
-  `/`) is neutralized by replacing `<` with `&lt;`; other markup is kept.
+  (`notion_event`, `notion_page`, `notion_comments`, `notion_search`, `notion_rows`, `meta`,
+  `content`, in any case and with spaces after `<` or `/`) is neutralized by replacing `<` with
+  `&lt;`; other markup is kept.
 
 ## 12. Errors
 
@@ -468,6 +506,8 @@ server's body). Retryable codes have already been retried (§4) when they reach 
 | `PERMISSION_DENIED` | no | 403, or a role too low for a write |
 | `WRITE_REJECTED` | no | a transaction answered with 400 `ValidationError` |
 | `WRITE_NOT_APPLIED` | no | the write returned 200 but its read-back does not show it (§5) |
+| `CONFLICT` | no | `ifVersion` no longer matches the page's content version; nothing was sent (§5) |
+| `OUTCOME_UNKNOWN` | no | a transaction was sent but no clear answer came back; it may or may not have been applied (§4) |
 | `INVALID_ARGUMENT` | no | bad input: IDs, options, a search `limit` above 1,000, an unknown workspace, an explicit watch without roots |
 | `INVALID_STATE` | no | the call does not fit the current state, e.g. a closed state store or a stopped Message Store |
 | `SEARCH_LIMIT` | no | reserved; v0.1 reports the search limit as `INVALID_ARGUMENT` |

@@ -7,7 +7,7 @@ import { DEFAULT_USER_AGENT, HttpClient, type CallOptions, type FetchLike } from
 import { DEFAULT_MESSAGE_STORE_URL, MessageStore, messageStoreHeaders, type MessageStoreHealth, type MessageStoreSignal, type SubscribeEntry, type WebSocketFactory } from "./msgstore.js";
 import { NotionError, isNotionError } from "../errors.js";
 import type { CredentialStore } from "./credentials.js";
-import { newBlockId, newRandomId, normalizeId } from "./ids.js";
+import { decodeBlockId, newBlockId, newRandomId, normalizeId } from "./ids.js";
 import { Records, type Operation, type RecordEntry, type RecordPointer } from "./records.js";
 import type { SessionCheckTrigger, SessionEvents, SessionHealth, SessionState } from "./session.js";
 
@@ -155,6 +155,11 @@ export class NotionCore {
   newBlockId(): string {
     if (this.spaceShortId === undefined) throw new NotionError("INVALID_STATE", "no workspace is bound; call bindWorkspace() first");
     return newBlockId(this.spaceShortId);
+  }
+
+  /** Whether `id` is a block ID made for the bound workspace (UUID v8 with its short ID). */
+  isWorkspaceBlockId(id: string): boolean {
+    return this.spaceShortId !== undefined && decodeBlockId(id)?.spaceShortId === this.spaceShortId;
   }
 
   /** A new ID for discussion, comment, collection and collection_view records (UUID v4). */

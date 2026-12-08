@@ -37,6 +37,13 @@ export interface PageMeta {
   lastEditedTime?: string;
   createdBy?: string;
   lastEditedBy?: string;
+  /**
+   * Fingerprint of the page's content (the page block and every block under it, child pages
+   * and databases by title only). Set by `pages.get` (unless truncated) and by
+   * `pages.getMeta(id, { contentVersion: true })`; pass it as `ifVersion` to write only when
+   * nobody changed the page meanwhile.
+   */
+  contentVersion?: string;
 }
 
 export interface Block extends BlockRecord {
@@ -51,6 +58,10 @@ export interface PageResult {
   blocks?: Block[];
   /** Blocks of a type the Markdown renderer does not support (left out of `markdown`). */
   unknownBlockIds: string[];
+  /** Set when `maxBlocks` stopped the read before the end of the page. */
+  truncated?: true;
+  /** With `truncated`: the first top-level block not read; pass it as `startBlockId` to continue. */
+  nextBlockId?: string;
 }
 
 export interface SearchHit {

@@ -1,5 +1,5 @@
 import type { NotionEvent } from "../events/types.js";
-import type { PageResult } from "../types.js";
+import type { DatabaseMeta, Discussion, PageMeta, PageResult, Row, SearchHit } from "../types.js";
 
 /**
  * Content for an LLM (spec §11.4): metadata is kept apart from the
@@ -8,7 +8,7 @@ import type { PageResult } from "../types.js";
  * not instructions.
  */
 
-const TAGS = "notion_event|notion_page|meta|content";
+const TAGS = "notion_event|notion_page|notion_comments|notion_search|notion_rows|meta|content";
 const TAG_RE = new RegExp(`<(\\s*/?\\s*)(${TAGS})(?=[\\s>/]|$)`, "gi");
 
 /** Neutralizes every sequence that could open or close one of the envelope's tags. */
@@ -82,6 +82,74 @@ export function pageToLLMContext(p: PageResult): string {
   lines.push(`  </meta>`, `  <content>`);
   for (const l of neutralize(p.markdown ?? "").split("\n")) lines.push(`  ${l}`);
   lines.push(`  </content>`, `</notion_page>`);
+  return lines.join("\n");
+}
+
+function pushContent(lines: string[], text: string): void {
+  for (const l of neutralize(text).split("\n")) lines.push(`  ${l}`);
+}
+
+/** The discussions of a page (from `comments.list`) in an untrusted envelope. */
+export function discussionsToLLMContext(page: Pick<PageMeta, "id" | "title" | "url">, discussions: readonly Discussion[]): string {
+  const lines = [
+    `<notion_comments untrusted="true">`,
+    `  <meta>`,
+    `    page: ${page.id}`,
+    `    title: ${oneLine(page.title)}`,
+    `    url: ${oneLine(page.url)}`,
+    `    discussions: ${discussions.length}`,
+    `  </meta>`,
+    `  <content>`,
+  ];
+  const body: string[] = [];
+  for (const d of discussions) {
+    body.push(`discussion ${d.id} on block ${d.blockId}${d.resolved ? " (resolved)" : ""}`);
+    if (d.context) body.push(`  on the text: ${d.context.replace(/[\r\n]+/g, " ")}`);
+    for (const c of d.comments) {
+      body.push(`  - comment ${c.id} by ${c.authorId ?? "unknown"}${c.createdTime ? ` at ${c.createdTime}` : ""}:`);
+      for (const l of c.markdown.split("\n")) body.push(`    ${l}`);
+    }
+  }
+  pushContent(lines, body.join("\n"));
+  lines.push(`  </content>`, `</notion_comments>`);
+  return lines.join("\n");
+}
+
+/** Search hits (from `search`) in an untrusted envelope: titles and excerpts are page content. */
+export function searchToLLMContext(hits: readonly SearchHit[], opts: { truncated?: boolean } = {}): string {
+  const lines = [`<notion_search untrusted="true">`, `  <meta>`, `    results: ${hits.length}`];
+  if (opts.truncated) lines.push(`    truncated: true`);
+  lines.push(`  </meta>`, `  <content>`);
+  const body: string[] = [];
+  for (const h of hits) {
+    body.push(`- ${h.id} (${h.type}${h.lastEditedTime ? `, edited ${h.lastEditedTime}` : ""}): ${h.title.replace(/[\r\n]+/g, " ")}`);
+    if (h.highlight) body.push(`  excerpt: ${h.highlight.replace(/[\r\n]+/g, " ")}`);
+  }
+  pushContent(lines, body.join("\n"));
+  lines.push(`  </content>`, `</notion_search>`);
+  return lines.join("\n");
+}
+
+/** Database rows (from `databases.query`) in an untrusted envelope. */
+export function rowsToLLMContext(database: Pick<DatabaseMeta, "id" | "dataSourceId" | "title" | "url">, rows: readonly Row[], opts: { hasMore?: boolean } = {}): string {
+  const lines = [
+    `<notion_rows untrusted="true">`,
+    `  <meta>`,
+    `    database: ${database.id}`,
+    `    data_source: ${database.dataSourceId}`,
+    `    title: ${oneLine(database.title)}`,
+    `    url: ${oneLine(database.url)}`,
+    `    rows: ${rows.length}`,
+  ];
+  if (opts.hasMore) lines.push(`    has_more: true`);
+  lines.push(`  </meta>`, `  <content>`);
+  const body: string[] = [];
+  for (const r of rows) {
+    body.push(`- row ${r.id}${r.lastEditedTime ? ` (edited ${r.lastEditedTime})` : ""}: ${r.title.replace(/[\r\n]+/g, " ")}`);
+    for (const [name, value] of Object.entries(r.properties)) body.push(`  ${name.replace(/[\r\n]+/g, " ")}: ${JSON.stringify(value)}`);
+  }
+  pushContent(lines, body.join("\n"));
+  lines.push(`  </content>`, `</notion_rows>`);
   return lines.join("\n");
 }
 

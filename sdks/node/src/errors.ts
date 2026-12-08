@@ -17,6 +17,8 @@ export type NotionErrorCode =
   | "NOT_FOUND"
   | "WRITE_REJECTED"
   | "WRITE_NOT_APPLIED"
+  | "CONFLICT"
+  | "OUTCOME_UNKNOWN"
   | "SEARCH_LIMIT"
   | "INVALID_ARGUMENT"
   | "INVALID_STATE"

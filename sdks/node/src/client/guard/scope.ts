@@ -1,8 +1,10 @@
 import { normalizeId } from "../../core/ids.js";
 import { NotionError } from "../../errors.js";
 import type { Logger } from "../../util/logger.js";
-import type { NotionClient, PageWithContext } from "../client.js";
-import type { ContentEdit, CreateCommentOptions, CreatePageOptions } from "../write-api.js";
+import type { NotionClient, PageWithContext, ReadPageOptions, SearchResultWithContext } from "../client.js";
+import { attachLLMContext, searchToLLMContext } from "./llm-context.js";
+import type { PageMeta } from "../types.js";
+import type { ContentEdit, CreateCommentOptions, CreatePageOptions, ReplyOptions, WriteOptions } from "../write-api.js";
 import type { PropertyInput } from "../write.js";
 
 /**
@@ -45,10 +47,12 @@ const CACHE_MS = 60_000;
 
 export class ScopedNotionClient {
   readonly pages: {
-    get(pageId: string, opts?: { format?: "markdown" | "blocks"; signal?: AbortSignal }): Promise<PageWithContext>;
+    get(pageId: string, opts?: ReadPageOptions): Promise<PageWithContext>;
+    getMeta(pageId: string, opts?: { contentVersion?: boolean; signal?: AbortSignal }): Promise<PageMeta>;
+    newId(): Promise<string>;
     create(opts: CreatePageOptions): ReturnType<Client["pages"]["create"]>;
-    updateProperties(pageId: string, properties: Record<string, PropertyInput>): ReturnType<Client["pages"]["updateProperties"]>;
-    updateContent(pageId: string, edit: ContentEdit): ReturnType<Client["pages"]["updateContent"]>;
+    updateProperties(pageId: string, properties: Record<string, PropertyInput>, opts?: WriteOptions): ReturnType<Client["pages"]["updateProperties"]>;
+    updateContent(pageId: string, edit: ContentEdit, opts?: WriteOptions): ReturnType<Client["pages"]["updateContent"]>;
   };
   readonly databases: {
     get(dbId: string): ReturnType<Client["databases"]["get"]>;
@@ -57,7 +61,7 @@ export class ScopedNotionClient {
   readonly comments: {
     list(pageId: string, opts?: Parameters<Client["comments"]["list"]>[1]): ReturnType<Client["comments"]["list"]>;
     create(opts: CreateCommentOptions): ReturnType<Client["comments"]["create"]>;
-    reply(discussionId: string, markdown: string): ReturnType<Client["comments"]["reply"]>;
+    reply(discussionId: string, markdown: string, opts?: ReplyOptions): ReturnType<Client["comments"]["reply"]>;
   };
   readonly users: {
     list(opts?: Parameters<Client["users"]["list"]>[0]): ReturnType<Client["users"]["list"]>;
@@ -85,6 +89,13 @@ export class ScopedNotionClient {
         await self.checkRead("pages.get", pageId);
         return client.pages.get(pageId, opts);
       },
+      async getMeta(pageId, opts) {
+        await self.checkRead("pages.getMeta", pageId);
+        return client.pages.getMeta(pageId, opts);
+      },
+      newId() {
+        return client.pages.newId();
+      },
       async create(opts) {
         const p = opts.parent as Record<string, unknown>;
         if (typeof p.pageId === "string") await self.checkRead("pages.create", p.pageId);
@@ -95,15 +106,15 @@ export class ScopedNotionClient {
         await self.checkWrite("pages.create", opts);
         return client.pages.create(opts);
       },
-      async updateProperties(pageId, properties) {
+      async updateProperties(pageId, properties, opts) {
         await self.checkRead("pages.updateProperties", pageId);
-        await self.checkWrite("pages.updateProperties", { pageId, properties });
-        return client.pages.updateProperties(pageId, properties);
+        await self.checkWrite("pages.updateProperties", { pageId, properties, ...(opts ?? {}) });
+        return client.pages.updateProperties(pageId, properties, opts);
       },
-      async updateContent(pageId, edit) {
+      async updateContent(pageId, edit, opts) {
         await self.checkRead("pages.updateContent", pageId);
-        await self.checkWrite("pages.updateContent", { pageId, edit });
-        return client.pages.updateContent(pageId, edit);
+        await self.checkWrite("pages.updateContent", { pageId, edit, ...(opts ?? {}) });
+        return client.pages.updateContent(pageId, edit, opts);
       },
     };
 
@@ -128,13 +139,13 @@ export class ScopedNotionClient {
         await self.checkWrite("comments.create", opts);
         return client.comments.create(opts);
       },
-      async reply(discussionId, markdown) {
+      async reply(discussionId, markdown, opts) {
         const id = normalizeId(discussionId, "discussionId");
         const disc = (await client.core.records.get<{ parent_id?: string }>({ table: "discussion", id })).value;
         if (!disc.parent_id) throw self.deny("comments.reply", "the discussion has no page");
         await self.checkRead("comments.reply", disc.parent_id);
-        await self.checkWrite("comments.reply", { discussionId, markdown });
-        return client.comments.reply(discussionId, markdown);
+        await self.checkWrite("comments.reply", { discussionId, markdown, ...(opts ?? {}) });
+        return client.comments.reply(discussionId, markdown, opts);
       },
     };
 
@@ -169,7 +180,7 @@ export class ScopedNotionClient {
     if (!this.roots) return res;
     const kept = [];
     for (const hit of res.results) if (await this.inScope(hit.id)) kept.push(hit);
-    return { ...res, results: kept };
+    return attachLLMContext({ results: kept, truncated: res.truncated }, (r) => searchToLLMContext(r.results, { truncated: r.truncated })) as SearchResultWithContext;
   }
 
   /** Whether a page, database or block lies inside the scope (cached for a minute). */

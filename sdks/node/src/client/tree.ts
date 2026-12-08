@@ -56,6 +56,41 @@ export class RecordCache implements RecordSource {
   }
 
   /**
+   * Reads the subtrees of several blocks of one page (its top-level blocks, say), level by level,
+   * and returns how many blocks each subtree holds. Child pages and databases among them are read
+   * as single blocks.
+   */
+  async loadSubtrees(rootIds: readonly string[], signal?: AbortSignal): Promise<Map<string, number>> {
+    const owner = new Map<string, string>();
+    const counts = new Map<string, number>();
+    for (const r of rootIds) {
+      owner.set(r, r);
+      counts.set(r, 0);
+    }
+    const seen = new Set<string>();
+    let level = [...new Set(rootIds)];
+    while (level.length) {
+      await this.loadBlocks(level, signal);
+      const next: string[] = [];
+      for (const id of level) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const root = owner.get(id)!;
+        counts.set(root, counts.get(root)! + 1);
+        const b = this.blocks.get(id);
+        if (!b || b.alive === false || BOUNDARY.has(b.type)) continue;
+        for (const child of b.content ?? []) {
+          if (seen.has(child) || owner.has(child)) continue;
+          owner.set(child, root);
+          next.push(child);
+        }
+      }
+      level = next;
+    }
+    return counts;
+  }
+
+  /**
    * Reads the whole subtree under `rootId`, level by level, following `content` until no
    * unread ID is left. Child pages and databases are read
    * as single blocks; their own content is not.
